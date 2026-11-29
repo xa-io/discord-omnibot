@@ -2,7 +2,7 @@
 
 Last updated: September 17, 2026
 
-These Terms of Service govern your use of **𝕏. / Discord OmniBot** (Discord application ID `1264424150664089611`), referred to below as "the bot." By installing or using the bot, you agree to these terms. If you do not agree, do not use the bot; server administrators can remove it or restrict its access.
+These Terms of Service govern your use of **𝕏. / Discord OmniBot**, referred to below as "the bot." By installing or using the bot, you agree to these terms. If you do not agree, do not use the bot; server administrators can remove it or restrict its access.
 
 ## Eligibility and acceptable use
 

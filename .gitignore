@@ -1,0 +1,18 @@
+# Only reviewed project files are eligible for sharing.
+*
+!/.gitignore
+!/.env.example
+!/bot.py
+!/requirements.txt
+!/README.md
+!/LICENSE
+!/TERMS.md
+!/PRIVACY.md
+!/examples/
+!/examples/items.json
+!/examples/pairs.txt
+!/docs/
+!/docs/terminal-example.png
+!/tests/
+!/tests/test_maintenance.py
+!/tests/test_teamcraft.py

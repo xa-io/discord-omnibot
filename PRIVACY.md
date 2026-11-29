@@ -4,7 +4,7 @@ Effective date: August 11, 2026
 
 Last updated: August 11, 2026
 
-This Privacy Policy explains how the Discord application **𝕏.**, also described as **Discord OmniBot** (Discord application ID `1264424150664089611`), accesses, uses, shares, stores, and deletes data when it is installed in or used from a Discord server or direct message.
+This Privacy Policy explains how the Discord application **𝕏.**, also described as **Discord OmniBot**, accesses, uses, shares, stores, and deletes data when it is installed in or used from a Discord server or direct message.
 
 ## Data the app accesses
 

@@ -23,13 +23,17 @@
 #
 # Important Note: Requires Discord bot token and proper .env configuration. See installation instructions below.
 #
-# OmniBot v1.1
+# OmniBot v1.31
 # Multi-platform Discord bot for link embed fixing, crypto monitoring, and FFXIV item searches
 # Created by: https://github.com/xa-io
-# Last Updated: 2026-01-13 09:45:00
+# Last Updated: 2026-10-16 10:27:14
 #
 # ## Release Notes ##
 #
+# v1.31 - Skip failed data-center lookups and show available single-item search results
+# Unreleased - Teamcraft item results with partial subtotals, blank missing prices, and whole-stack tax totals
+# v1.3 - Added !maint with FFXIV maintenance windows and standard reaction deletion
+# v1.2 - Added !uptime command; disabled Reddit (rxddit) embedding due to issues (toggle via enable_reddit_embedding)
 # v1.1 - Added support for hard-coded amounts and price limits in !search command
 # v1.0 - Initial release with multi-platform support and advanced FFXIV search features
 #
@@ -42,7 +46,7 @@
 #    DISCORD_BOT_TOKEN=your_discord_bot_token_here
 #    DISCORD_CHANNEL_ID=your_channel_id_here
 #    PAIRS_FILE=path_to_your_pairs_file_here
-#    WEBHOOK_URL=your_discord_webhook_url_here
+#    DISCORD_WEBHOOK_URL=your_discord_webhook_url_here
 #    ITEM_MAPPING_JSON_PATH=path_to_your_item_mapping_json_file_here
 #    LOG_FILE_NAME=log.txt
 #
@@ -54,6 +58,7 @@
 # Available Commands:
 # - !xhelp: Show help and command list
 # - !status: Show bot's current status
+# - !uptime: Show how long the bot has been running
 # - !stats: Display number of links corrected
 # - !8ball <question>: Ask the Magic 8-Ball
 # - !random: Generate random number (1-1000)
@@ -68,15 +73,21 @@
 # - !search <item> <price>: Find items under price limit
 # - !howtosearch or !hts: Learn how to use search command
 # - !keys: Show current Dalamud keys from Kamori API
+# - !maint: Show current or upcoming FFXIV maintenance
 #
 # Files Generated:
 # - log.txt: Corrected links log with timestamps
 ############################################################################################################################
 
-import os, ssl, re, atexit, random, signal, aiohttp, asyncio, discord, requests, json
+import os, ssl, re, atexit, random, signal, aiohttp, asyncio, discord, requests, json, time
+import base64, binascii
+from urllib.parse import urlsplit, unquote
 from datetime import datetime
 from dotenv import load_dotenv
 from discord.ext import commands, tasks
+
+# Record when the script started (used by the !uptime command)
+script_start_time = datetime.now()
 
 # Load environment variables
 load_dotenv()
@@ -95,11 +106,14 @@ item_mapping_json_path = os.getenv('ITEM_MAPPING_JSON_PATH')
 use_pairs_file_feature = True
 show_pricing_alerts = False
 show_coin_in_help_menu = True
+enable_reddit_embedding = False  # Reddit (rxddit) embedding disabled due to issues; flip to True to re-enable
 excluded_coins = ['LSETH', 'CBETH', 'WBTC', 'PAX', 'PYUSD', 'DAI', 'GUSD', 'USDT', 'GYEN', 'MSOL']
 crypto_or_custom_stats = "crypto"
 use_ffxiv_universalis_api = True
 items_per_page = 20  # or any number of items you want per page
 UNIVERSALIS_API_URL = 'https://universalis.app/api/v2'
+# Maintenance Scanner output on the computer hosting the bot.
+MAINTENANCE_FILE_PATH = os.getenv('MAINTENANCE_FILE_PATH', 'maintenance_hours.json')
 
 # Setting up intents
 intents = discord.Intents.default()
@@ -113,8 +127,6 @@ bot = commands.Bot(command_prefix='!', intents=intents)
 
 # Custom SSL context to disable SSL verification
 ssl_context = ssl.create_default_context()
-ssl_context.check_hostname = False
-ssl_context.verify_mode = ssl.CERT_NONE
 
 # Get the directory of the current script
 script_dir = os.path.dirname(os.path.realpath(__file__))
@@ -122,6 +134,35 @@ script_dir = os.path.dirname(os.path.realpath(__file__))
 # Dictionary to track bot messages and their original authors
 message_author_map = {}
 message_pages = {}  # Define this as a global variable
+reaction_cleanup_tasks = set()
+
+
+async def expire_message_controls(message, timeout, emojis):
+    await asyncio.sleep(timeout)
+    # Stop accepting controls even if Discord refuses the visible cleanup.
+    message_author_map.pop(message.id, None)
+    message_pages.pop(message.id, None)
+    for emoji in emojis:
+        for attempt in range(3):
+            try:
+                await message.remove_reaction(emoji, bot.user)
+                break
+            except discord.NotFound:
+                return
+            except discord.Forbidden:
+                print(f'Cannot remove expired reaction on message {message.id}: permission denied.')
+                break
+            except discord.HTTPException as error:
+                if attempt == 2:
+                    print(f'Cannot remove expired reaction on message {message.id}: HTTP {error.status}.')
+                else:
+                    await asyncio.sleep(2 * (attempt + 1))
+
+
+def schedule_control_expiry(message, timeout=30, emojis=('\u267b\ufe0f',)):
+    task = asyncio.create_task(expire_message_controls(message, timeout, emojis))
+    reaction_cleanup_tasks.add(task)
+    task.add_done_callback(reaction_cleanup_tasks.discard)
 
 # Cryptocurrencies to track for status updates
 cryptos = ["BTC", "ETH", "SOL", "DOGE", "AVAX", "LTC", "BNB"]
@@ -171,12 +212,28 @@ item_mapping = {}
 def format_price_with_commas(price):
     return f"{int(price):,}"
 
+# Function to format an elapsed-time delta into a human-readable uptime string
+def format_uptime(delta):
+    total_seconds = int(delta.total_seconds())
+    days, remainder = divmod(total_seconds, 86400)
+    hours, remainder = divmod(remainder, 3600)
+    minutes, seconds = divmod(remainder, 60)
+    parts = []
+    if days:
+        parts.append(f"{days}d")
+    if hours or days:
+        parts.append(f"{hours}h")
+    if minutes or hours or days:
+        parts.append(f"{minutes}m")
+    parts.append(f"{seconds}s")
+    return ' '.join(parts)
+
 # Function to log links to the log file with UTF-8 encoding and timestamp
 def log_link(author, link):
     log_path = os.path.join(script_dir, log_file_name)
     timestamp = datetime.now().strftime('%m-%d-%y %H:%M:%S')
     with open(log_path, 'a', encoding='utf-8') as log_file:
-        log_file.write(f'{timestamp} - {link}\n')
+        log_file.write(f'{timestamp} - {author}: {link}\n')
 
 # Function to get the number of lines in the log file
 def get_log_count():
@@ -211,13 +268,233 @@ def load_pairs():
 def load_item_mapping():
     global item_mapping
     try:
-        with open(item_mapping_json_path, 'r') as file:
+        with open(item_mapping_json_path, 'r', encoding='utf-8-sig') as file:
             raw_mapping = json.load(file)
             item_mapping = {value.lower(): key for key, value in raw_mapping.items()}
             print(f"Loaded {len(item_mapping)} items into memory.")
     except FileNotFoundError:
         print(f"Error: The file {item_mapping_json_path} was not found.")
         item_mapping = {}
+
+def parse_teamcraft_import(url):
+    """Decode bounded Teamcraft item ID / craft type / quantity triples locally."""
+    if len(url) > 16000:
+        raise ValueError('Teamcraft URL is too long.')
+    parsed = urlsplit(url.strip().strip('<>'))
+    if (parsed.scheme != 'https' or parsed.netloc.lower() != 'ffxivteamcraft.com'
+            or not parsed.path.startswith('/import/')):
+        raise ValueError('Use an https://ffxivteamcraft.com/import/... URL.')
+    payload = unquote(parsed.path[len('/import/'):])
+    try:
+        decoded = base64.b64decode(payload + '=' * (-len(payload) % 4),
+                                   altchars=b'-_', validate=True).decode('ascii')
+    except (ValueError, UnicodeError, binascii.Error):
+        raise ValueError('The Teamcraft import payload is invalid.') from None
+    items = {}
+    for row in decoded.split(';'):
+        if not re.fullmatch(r'[0-9]+,(?:null|[0-9]+),[0-9]+', row):
+            raise ValueError('Expected Teamcraft item ID, craft type, quantity rows.')
+        item_id, _, quantity = row.split(',')
+        item_id, quantity = int(item_id), int(quantity)
+        if not 0 < item_id <= 2147483647 or not 0 < quantity <= 999:
+            raise ValueError('Each item must have a valid ID and a quantity from 1 to 999.')
+        items[item_id] = items.get(item_id, 0) + quantity
+        if len(items) > 50 or items[item_id] > 999:
+            raise ValueError('Import up to 50 different items, with at most 999 units per item.')
+    return items
+
+
+def cheapest_stack_purchase(listings, needed):
+    """Exact 0/1 covering knapsack: a listing is bought once, in its entirety."""
+    # Cap quantity states at the target, retaining immutable backtracking chains.
+    states = {0: (0, 0, None)}
+    for listing in listings:
+        quantity = listing['quantity']
+        cost = listing['pricePerUnit'] * quantity + listing['tax']
+        for obtained, (spent, units, chain) in list(states.items()):
+            if obtained == needed:
+                continue
+            target = min(needed, obtained + quantity)
+            candidate = (spent + cost, units + quantity, (listing, chain))
+            if target not in states or candidate[:2] < states[target][:2]:
+                states[target] = candidate
+    if needed not in states:
+        return None
+    cost, units, chain = states[needed]
+    purchases = []
+    while chain is not None:
+        listing, chain = chain
+        purchases.append(listing)
+    return {'cost': cost, 'units': units, 'listings': purchases}
+
+
+def rank_teamcraft_worlds(items, responses):
+    """Reject incomplete responses; never combine inventory from different worlds."""
+    worlds = {}
+    for dc, response in responses:
+        if not isinstance(response, dict):
+            raise ValueError(f'Invalid Universalis response for {dc}. Please retry.')
+        records = response.get('items') if 'items' in response else {
+            str(response.get('itemID')): response}
+        unresolved = response.get('unresolvedItems', [])
+        if (not isinstance(records, dict) or not isinstance(unresolved, list)
+                or any(type(i) is not int or i not in items for i in unresolved)):
+            raise ValueError(f'Universalis returned invalid item data on {dc}. Please retry.')
+        for item_id in items:
+            if item_id in unresolved:
+                continue  # Explicitly unavailable: every world on this DC lacks this item.
+            record = records.get(str(item_id))
+            if not isinstance(record, dict) or not isinstance(record.get('listings'), list):
+                raise ValueError(f'Universalis has no usable data for item {item_id} on {dc}.')
+            listings = record['listings']
+            count = record.get('listingsCount')
+            if type(count) is not int or count != len(listings):
+                raise ValueError(f'Universalis returned incomplete listings on {dc}; cannot rank worlds reliably.')
+            for listing in listings:
+                if (not isinstance(listing, dict)
+                        or any(type(listing.get(key)) is not int for key in
+                               ('worldID', 'quantity', 'pricePerUnit', 'tax'))
+                        or listing['worldID'] <= 0 or listing['quantity'] <= 0
+                        or listing['pricePerUnit'] <= 0 or listing['tax'] < 0
+                        or not isinstance(listing.get('worldName'), str)
+                        or not listing['worldName']):
+                    raise ValueError(f'Universalis returned invalid listing data on {dc}. Please retry.')
+                world = worlds.setdefault(listing['worldID'], {
+                    'name': listing['worldName'], 'dc': dc, 'items': {}, 'timestamps': []})
+                world['items'].setdefault(item_id, []).append(listing)
+                reviewed = listing.get('lastReviewTime')
+                if type(reviewed) is int and reviewed > 0:
+                    world['timestamps'].append(reviewed)
+    ranked, incomplete = [], []
+    work = 0
+    for world in worlds.values():
+        missing = [item_id for item_id, needed in items.items()
+                   if sum(x['quantity'] for x in world['items'].get(item_id, [])) < needed]
+        if missing:
+            incomplete.append((world, missing))
+        work += sum(needed * len(world['items'].get(item_id, [])) for item_id, needed in items.items())
+        if work > 10000000:
+            raise ValueError('This list is too large to optimize safely. Use a region or a smaller list.')
+        world['purchases'] = {}
+        for item_id, needed in items.items():
+            listings = world['items'].get(item_id, [])
+            available = sum(row['quantity'] for row in listings)
+            if available:
+                world['purchases'][item_id] = cheapest_stack_purchase(listings, min(needed, available))
+        world['total'] = sum(p['cost'] for p in world['purchases'].values())
+        if not missing:
+            ranked.append(world)
+    return sorted(ranked, key=lambda w: (w['total'], w['name'])), incomplete
+
+
+async def fetch_teamcraft_data(session, dc, items):
+    url = f"{UNIVERSALIS_API_URL}/{dc}/" + ','.join(map(str, items))
+    for attempt in range(3):
+        async with session.get(url, params={'listings': 10000, 'entries': 0}) as response:
+            if (response.status == 429 or response.status >= 500) and attempt < 2:
+                await asyncio.sleep(1 + attempt * 2)
+                continue
+            response.raise_for_status()
+            return dc, await response.json()
+
+
+async def send_teamcraft_response(ctx, content=None, *, embed=None):
+    message = await ctx.send(content) if embed is None else await ctx.send(embed=embed)
+    message_author_map[message.id] = ctx.author.id
+    schedule_control_expiry(message, 300)
+    try:
+        await message.add_reaction('\u267b\ufe0f')
+    except discord.HTTPException:
+        # Missing reaction permissions must not prevent the remaining results.
+        pass
+    return message
+
+
+async def search_teamcraft(ctx, url, data_centers, region_code):
+    try:
+        items = parse_teamcraft_import(url)
+    except ValueError as error:
+        await send_teamcraft_response(ctx, str(error))
+        return
+    # Bound the aggregate workload too, rather than launching every DC at once.
+    if getattr(search_teamcraft, 'busy', False):
+        await send_teamcraft_response(ctx, 'A Teamcraft search is already running. Please try again shortly.')
+        return
+    search_teamcraft.busy = True
+    try:
+        try:
+            await ctx.message.delete()
+        except (discord.NotFound, discord.Forbidden):
+            pass
+        async def collect():
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=25)) as session:
+                results = []
+                for start in range(0, len(data_centers), 3):
+                    results.extend(await asyncio.gather(*(
+                        fetch_teamcraft_data(session, dc, items)
+                        for dc in data_centers[start:start + 3])))
+                return results
+        responses = await asyncio.wait_for(collect(), timeout=120)
+        ranked, incomplete = await asyncio.get_running_loop().run_in_executor(
+            None, rank_teamcraft_worlds, items, responses)
+    except (aiohttp.ClientError, asyncio.TimeoutError):
+        await send_teamcraft_response(ctx, 'Universalis is unavailable or rate-limited. No complete comparison was made; please retry.')
+        return
+    except ValueError as error:
+        await send_teamcraft_response(ctx, str(error))
+        return
+    finally:
+        search_teamcraft.busy = False
+
+    names = {str(item_id): name for name, item_id in item_mapping.items()}
+    def item_label(item_id):
+        return names.get(str(item_id), f'Item {item_id}')
+
+    scope = region_code or 'All regions'
+    worlds = ranked + [world for world, _ in incomplete]
+    selections = {}
+    for item_id, needed in items.items():
+        candidates = [(world, world['purchases'][item_id]) for world in worlds
+                      if item_id in world['purchases']]
+        if ranked:
+            selections[item_id] = (ranked[0], ranked[0]['purchases'][item_id])
+        elif candidates:
+            # Prefer sufficient stock, then the largest available quantity, then cost.
+            selections[item_id] = min(candidates, key=lambda pair: (
+                -min(needed, pair[1]['units']), pair[1]['cost'], pair[0]['name']))
+
+    subtotal = sum(purchase['cost'] for _, purchase in selections.values())
+    summary = (f'{"Total" if ranked else "Subtotal"}: {subtotal:,} gil (tax included)'
+               if selections else 'No results')
+    display_rows = []
+    # Stable grouping preserves import order within found and missing items.
+    for item_id in sorted(items, key=lambda item_id: item_id not in selections):
+        label = item_label(item_id)
+        selected = selections.get(item_id)
+        if selected is None:
+            row = f'No results - {label} - '
+        else:
+            world, purchase = selected
+            partial = ' (partial)' if purchase['units'] < items[item_id] else ''
+            row = f'{world["name"]} - {label} - {purchase["cost"]:,} gil{partial}'
+        display_rows.append(discord.utils.escape_markdown(row))
+
+    # Bound pages by actual text length as well as the normal search page size.
+    pages, rows = [], []
+    for row in display_rows:
+        if rows and (len(rows) >= 20 or len('\n'.join(rows + [row])) > 3500):
+            pages.append(rows)
+            rows = []
+        rows.append(row)
+    if rows:
+        pages.append(rows)
+    for index, rows in enumerate(pages):
+        embed = discord.Embed(title=f'Search results - {scope} ({index + 1}/{len(pages)})',
+                              description='\n'.join(rows), color=discord.Color.blue())
+        embed.set_footer(text=summary)
+        await send_teamcraft_response(ctx, embed=embed)
+
+
 
 @bot.command(name='search')
 async def search_item(ctx, *, search_query):
@@ -248,6 +525,12 @@ async def search_item(ctx, *, search_query):
     else:
         data_centers = ['Aether', 'Crystal', 'Dynamis', 'Primal', 'Chaos', 'Light', 'Materia', 'Elemental', 'Gaia', 'Mana', 'Meteor']
     
+    # Teamcraft imports carry their own quantities; the region remains optional.
+    if idx < len(parts) and ('ffxivteamcraft.com' in parts[idx].lower()
+                            or parts[idx].startswith(('https://', 'http://', '<https://'))):
+        await search_teamcraft(ctx, ' '.join(parts[idx:]), data_centers, region_code)
+        return
+
     # Check if next word is a number (amount)
     if idx < len(parts) and parts[idx].isdigit():
         amount = int(parts[idx])
@@ -443,10 +726,24 @@ async def display_price_limit_search(ctx, item_name, all_listings, price_limit, 
     await display_page(ctx, item_name, all_listings, 0, search_mode='price_limit', search_data=search_data)
 
 async def fetch_item_data(item_id, data_center):
-    async with aiohttp.ClientSession() as session:
-        async with session.get(f'{UNIVERSALIS_API_URL}/{data_center}/{item_id}') as response:
-            data = await response.json()
-            return data
+    try:
+        timeout = aiohttp.ClientTimeout(total=15)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.get(f'{UNIVERSALIS_API_URL}/{data_center}/{item_id}') as response:
+                response.raise_for_status()
+                data = await response.json()
+                if not isinstance(data, dict) or not isinstance(data.get('listings'), list):
+                    raise ValueError('Invalid listings response')
+                for listing in data['listings']:
+                    if (not isinstance(listing, dict)
+                            or not isinstance(listing.get('worldName'), str)
+                            or not isinstance(listing.get('quantity'), int)
+                            or not isinstance(listing.get('pricePerUnit'), int)):
+                        raise ValueError('Invalid market listing')
+                return data
+    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as error:
+        print(f'Skipping Universalis {data_center} for item {item_id}: {type(error).__name__}: {error}')
+        return None
 
 async def display_page(ctx, item_name, all_listings, page, search_mode='normal', search_data=None):
     embed = None
@@ -543,6 +840,8 @@ async def display_page(ctx, item_name, all_listings, page, search_mode='normal',
 
         bot_message = await ctx.send(embed=embed)
         await bot_message.add_reaction('♻️')
+        message_author_map[bot_message.id] = ctx.author.id
+        schedule_control_expiry(bot_message, 300, ('\u267b\ufe0f', '\u2b05\ufe0f', '\u27a1\ufe0f'))
         
         # Add pagination arrows if needed
         total_pages = 1
@@ -558,15 +857,7 @@ async def display_page(ctx, item_name, all_listings, page, search_mode='normal',
             await asyncio.sleep(0.5)
             await bot_message.add_reaction('➡️')
 
-        message_author_map[bot_message.id] = ctx.author.id
         message_pages[bot_message.id] = (page, item_name, all_listings, search_mode, search_data)
-        await asyncio.sleep(300)
-        try:
-            await bot_message.remove_reaction('♻️', bot.user)
-            await bot_message.remove_reaction('⬅️', bot.user)
-            await bot_message.remove_reaction('➡️', bot.user)
-        except discord.errors.NotFound:
-            pass
 
 async def handle_page_turn(message, user, direction):
     message_id = message.id
@@ -849,11 +1140,7 @@ async def send_embed(ctx, embed):
     bot_message = await ctx.send(embed=embed)
     await bot_message.add_reaction('♻️')
     message_author_map[bot_message.id] = ctx.author.id
-    await asyncio.sleep(30)
-    try:
-        await bot_message.remove_reaction('♻️', bot.user)
-    except discord.errors.NotFound:
-        pass
+    schedule_control_expiry(bot_message)
 
 @bot.command(name='randomcoin')
 async def random_coin_command(ctx):
@@ -965,15 +1252,10 @@ async def on_message(message):
                 await bot_message.add_reaction('♻️')
                 # Store author info if needed
                 message_author_map[bot_message.id] = message.author.id
+                schedule_control_expiry(bot_message)
                 # Log the link usage
                 log_link(message.author.display_name, original_url)
 
-                # Remove the reaction after 30s
-                await asyncio.sleep(30)
-                try:
-                    await bot_message.remove_reaction('♻️', bot.user)
-                except discord.errors.NotFound:
-                    pass
 
             else:
                 print(f"URL returned non-OK status: {response.status_code}")
@@ -993,7 +1275,9 @@ async def on_message(message):
         updated_url_social = original_url_social  # Default: no change
 
         # Check which domain was matched
-        if 'reddit.com' in original_url_social:
+        # NOTE: Reddit embedding is currently disabled (enable_reddit_embedding = False).
+        # When disabled, Reddit links are left untouched and no branch below fires.
+        if 'reddit.com' in original_url_social and enable_reddit_embedding:
             updated_url_social = updated_url_social.replace('reddit.com', 'rxddit.com')
             # No verification for Reddit to avoid 403
             formatted_message = (
@@ -1005,13 +1289,9 @@ async def on_message(message):
             bot_message = await message.channel.send(formatted_message, files=files)
             await bot_message.add_reaction('♻️')
             message_author_map[bot_message.id] = message.author.id
+            schedule_control_expiry(bot_message)
             log_link(message.author.display_name, original_url_social)
 
-            await asyncio.sleep(30)
-            try:
-                await bot_message.remove_reaction('♻️', bot.user)
-            except discord.errors.NotFound:
-                pass
 
         elif 'tiktok.com' in original_url_social:
             updated_url_social = updated_url_social.replace('tiktok.com', 'vxtiktok.com')
@@ -1038,13 +1318,9 @@ async def on_message(message):
                     bot_message = await message.channel.send(formatted_message, files=files)
                     await bot_message.add_reaction('♻️')
                     message_author_map[bot_message.id] = message.author.id
+                    schedule_control_expiry(bot_message)
                     log_link(message.author.display_name, original_url_social)
 
-                    await asyncio.sleep(30)
-                    try:
-                        await bot_message.remove_reaction('♻️', bot.user)
-                    except discord.errors.NotFound:
-                        pass
                 else:
                     print(f"URL returned non-OK status: {response.status_code}")
                 response.close()
@@ -1084,13 +1360,9 @@ async def on_message(message):
                     bot_message = await message.channel.send(formatted_message, files=files)
                     await bot_message.add_reaction('♻️')
                     message_author_map[bot_message.id] = message.author.id
+                    schedule_control_expiry(bot_message)
                     log_link(message.author.display_name, original_url_social)
 
-                    await asyncio.sleep(30)
-                    try:
-                        await bot_message.remove_reaction('♻️', bot.user)
-                    except discord.errors.NotFound:
-                        pass
                 else:
                     print(f"URL returned non-OK status: {response.status_code}")
                 response.close()
@@ -1163,6 +1435,7 @@ async def xhelp_command(ctx):
     commands_value = (
         "`!xhelp` - Shows this help message.\n"
         "`!status` - Shows the bot's status.\n"
+        "`!uptime` - Shows how long the bot has been running.\n"
         "`!stats` - Shows the number of links corrected.\n"
         "`!8ball <question>` - Ask the magic 8 ball a question.\n"
         "`!random` - Get a random number between 1 and 1000.\n"
@@ -1190,9 +1463,16 @@ async def xhelp_command(ctx):
             "`!search <region> <item>` - Search in a specific region (NA/EU/OCE/JP).\n"
             "`!search <amount> <item>` - Find cheapest way to buy X items.\n"
             "`!search <item> <price>` - Find items under price limit.\n"
+            "`!search [region] <Teamcraft import URL>` - Cheapest world for a complete list.\n"
             "`!howtosearch` or `!hts` - Learn how to use the search command."
         )
     
+    embed.add_field(
+        name="FFXIV Maintenance",
+        value="`!maint` - Shows current or upcoming FFXIV maintenance.",
+        inline=False,
+    )
+
     # Add !keys command
     commands_value += "\n`!keys` - Shows current Dalamud keys from Kamori."
 
@@ -1293,6 +1573,14 @@ async def howtosearch_command(ctx):
     )
     
     embed.add_field(
+        name="Teamcraft Shopping List",
+        value=("`!search [region] <Teamcraft import URL>`\n"
+               "Omit the region to compare NA, EU, OCE and JP.\n"
+               "Shows all items, whole-stack prices and tax; missing prices stay blank.\n"
+               "Up to 50 items / 999 units each; accepts NQ or HQ. Results appear in Discord; react with \u267b\ufe0f to delete a response."),
+        inline=False,
+    )
+    embed.add_field(
         name="📋 Basic Search",
         value=(
             "`!search <item>` - Search all regions\n"
@@ -1389,11 +1677,72 @@ async def last10(ctx):
         embed = discord.Embed(title="Last 10 Volatile Coins", description="No recent volatile coins found.", color=discord.Color.red())
         await send_embed(ctx, embed)
 
+def load_maintenance_embed(path):
+    """Read the scanner's latest window and format its status at request time."""
+    with open(path, 'r', encoding='utf-8-sig') as maintenance_file:
+        data = json.load(maintenance_file)
+
+    if not isinstance(data, dict):
+        raise ValueError('Maintenance data must be a JSON object.')
+    start = data.get('maintenance_start_time')
+    end = data.get('maintenance_end_time')
+    if type(start) is not int or type(end) is not int:
+        raise ValueError('Maintenance timestamps must be integers.')
+    if (start, end) != (0, 0) and not (0 < start < end):
+        raise ValueError('Maintenance timestamps must be zero or a valid time window.')
+
+    now = time.time()
+    if (start, end) == (0, 0) or now >= end:
+        return discord.Embed(
+            title="FFXIV Maintenance",
+            description="There are no upcoming maintenance windows detected.",
+            color=0x00FF00,
+        )
+
+    active = start <= now
+    return discord.Embed(
+        title="FFXIV Maintenance - In Progress" if active else "FFXIV Maintenance - Upcoming",
+        description=f"**From:** <t:{start}:S>\n**To:** <t:{end}:S>",
+        color=0xFF0000 if active else 0xFFA500,
+    )
+
+
+@bot.command(name='maint')
+async def maintenance_command(ctx):
+    try:
+        embed = await asyncio.get_running_loop().run_in_executor(
+            None, load_maintenance_embed, MAINTENANCE_FILE_PATH
+        )
+    except (OSError, ValueError, UnicodeError) as error:
+        print(f"Failed to read maintenance hours: {type(error).__name__}")
+        embed = discord.Embed(
+            title="FFXIV Maintenance - Status Unavailable",
+            description="Unable to read maintenance information right now. Please try again later.",
+            color=0x808080,
+        )
+    await send_embed(ctx, embed)
+
+
 @bot.command(name='status')
 async def status_command(ctx):
     embed = discord.Embed(
         title="Bot Status",
         description="The bot is online and ready.",
+        color=0x00FF00  # Green color
+    )
+    await send_embed(ctx, embed)
+
+@bot.command(name='uptime')
+async def uptime_command(ctx):
+    now = datetime.now()
+    uptime_str = format_uptime(now - script_start_time)
+    embed = discord.Embed(
+        title="Bot Uptime",
+        description=(
+            f"**Uptime:** {uptime_str}\n"
+            f"**Started:** {script_start_time.strftime('%Y-%m-%d %H:%M:%S')}\n"
+            f"**Now:** {now.strftime('%Y-%m-%d %H:%M:%S')}"
+        ),
         color=0x00FF00  # Green color
     )
     await send_embed(ctx, embed)
